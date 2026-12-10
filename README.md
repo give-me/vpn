@@ -1,122 +1,116 @@
 # NordVPN Gateway
 
-NordVPN Gateway is a tool which turns your server into a gateway where NordVPN connection is placed behind different
-channels, like standalone [Shadowsocks](https://shadowsocks.org/), [Outline](https://getoutline.org/)
-and/or [Cloudflare Zero Trust](https://www.cloudflare.com/zero-trust/). It is useful when you cannot
-access [NordVPN](https://nordvpn.com/) directly or do not have a stable connection, but you do love their great
-protection including hiding your IP address and other cool features.
+NordVPN Gateway turns a Linux server into a gateway where a [NordVPN](https://nordvpn.com/) tunnel sits behind
+[Shadowsocks](https://shadowsocks.org/) and/or Shadowsocks-over-WebSockets. It is useful when you cannot access NordVPN
+directly or lack a stable connection, while still wanting to route traffic through it behind a resilient proxy channel.
 
 ## Installation
 
-There are three channels that can be used individually or jointly to access the gateway from your devices:
+Two channels can be used individually or together to access the gateway from your devices:
 
-| Channel                                 | Difficulty | Access control | Public access to a server  | Requirements                                                                                                                          |
-|-----------------------------------------|------------|----------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
-| Shadowsocks (traffic masking available) | Low        | Shared key     | Required by a domain or IP | Install [Outline Client App](https://getoutline.org/get-started/)                                                                     |
-| Shadowsocks-over-WebSockets             | Normal     | Shared key     | Required by a domain only  | Install [Outline Client App](https://getoutline.org/get-started/)                                                                     |
-| Shadowsocks with Outline VPN            | Normal     | Personal keys  | Required by a domain or IP | Install [Outline Client App and Outline Manager](https://getoutline.org/get-started/)                                                 |
-| Cloudflare Zero Trust                   | High       | Advanced       | Not required               | Get a free account for [Cloudflare Zero Trust](https://www.cloudflare.com/zero-trust/) and install [Cloudflare One](https://1.1.1.1/) |
+| Channel                                 | Difficulty | Access control | Public access to a server    | Requirements                                                                                                                                               |
+|-----------------------------------------|------------|----------------|------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Shadowsocks (traffic masking available) | Low        | Shared key     | Required by domain or IPv4   | Install [Outline Client App](https://getoutline.org/get-started/); if using a domain, point it to the server via an IPv4 `A` record only (no `AAAA`)      |
+| Shadowsocks-over-WebSockets             | Normal     | Shared key     | Required by domain only      | Install [Outline Client App](https://getoutline.org/get-started/), point the domain via an IPv4 `A` record only (no `AAAA`), and keep TCP port `443` free |
 
-> If your server has an ARM processor, you should not choose Outline VPN as a channel during installation because
-> vanilla Outline VPN does not support ARM processors. Other channels work perfectly with ARM processors.
+1. Prepare:
+   1. Get a [NordVPN](https://nordvpn.com/) subscription.
+   2. Fulfill the requirements for the channel(s) you plan to enable from the table above.
+   3. Provision a fresh **Ubuntu 24.04 LTS** server (e.g. on [DigitalOcean](https://digitalocean.com/) or similar).
 
-1. Make some preparations:
-    1. Buy a subscription for [NordVPN](https://nordvpn.com/).
-    2. Fulfill the requirements for one or several channels specified in the right column of the table above.
-    3. Create a new server based on Ubuntu using [DigitalOcean](https://digitalocean.com/) or another similar service.
+2. Connect over SSH and switch to `root`:
 
-2. Connect to the server via SSH and log in as root if needed:
+   ```bash
+   sudo --login
+   ```
 
-   ```sudo --login```
+3. Update the system:
 
-3. If you have no any possibility to reboot the server without SSH, it is strongly recommended to enable periodic reboot
-   server because NordVPN may hang and block access to the server via SSH until reboot (this has happened a couple of
-   times on ARM processors). For example, you can do it with a command below every Sunday at 12:00 AM:
+   ```bash
+   apt update && apt upgrade -y
+   ```
 
-   ```(crontab -l 2>/dev/null; echo "@weekly /usr/sbin/reboot --force --force >/dev/null 2>&1") | crontab -```
+4. Run the installer and follow the prompts:
 
-4. Upgrade the server:
-
-   ```apt update && apt upgrade -y```
-
-5. Configure the server and follow further instructions:
-
-   ```bash -c "$(curl -sSL https://github.com/give-me/vpn/raw/master/install.sh)"```
+   ```bash
+   bash -c "$(curl -fsSL https://github.com/give-me/vpn/raw/master/install.sh)"
+   ```
 
 ## Under the hood
 
-After following the instructions mentioned above, the channels configured by you will *automatically* start. After each
-rebooting the server, CRON *automatically* runs a script ```/opt/vpn-gateway/bin/gateway.sh``` which configures the
-server, connects VPN and checks health periodically. In case of connection loss, the script tries to reconnect VPN and
-reboots the server if tryings failed.
+Everything runs in Docker containers (Docker is installed from [get.docker.com](https://get.docker.com) if absent).
+Host routing is left untouched, and public ports are published by Docker on IPv4 (`0.0.0.0`):
 
-A file structure created by this tool during installation or using is as follows:
+- `gateway` holds the NordVPN client (NordLynx) with its kill switch and an `nftables` leak guard (dropping IPv6,
+  unsolicited `nordlynx` ingress, `invalid`/`untracked` egress, and outbound-initiated traffic on allowlisted ports), so
+  host SSH is never blocked. A monitor loop checks tunnel connectivity every 15 seconds, re-authenticates only when
+  logged out, reconnects when needed, and exits as a last resort for `systemd` to restart.
+- Enabled channels (`shadowsocks-ss`, `shadowsocks-ws`) run read-only with all Linux capabilities dropped inside the
+  `gateway` container's network namespace, so their outbound traffic can reach the Internet through the tunnel only.
+  Shadowsocks-over-WebSockets uses TLS-ALPN-01 on TCP `443` (port `80` is not required).
+- Named Docker volumes store persistent state (`gateway` for NordVPN client state, `shadowsocks-ws` for Caddy TLS
+  certificates).
+- `systemd` manages `vpn-gateway.service` and a bound unit for each enabled channel
+  (`vpn-gateway-shadowsocks-ss.service`, `vpn-gateway-shadowsocks-ws.service`), starting channels only after the leak
+  guard is active and re-attaching them automatically on restarts, crashes, or reboots.
 
-```
+File structure created during installation:
+
+```text
 /
-├── opt/
-│   └── vpn-gateway/
-│       ├── settings/         (a place to store channels' settings)
-│       ├── data/             (a place to store channels' data)
-│       ├── bin/
-│       │   ├── gateway.sh    (a task to start the gateway)
-│       │   ├── reinstall.sh  (a task to reinstall this tool)
-│       │   └── uninstall.sh  (a task to uninstall this tool)
-│       └── guide.txt         (instructions generated by this tool)
-└── var/
-    └── log/
-        └── vpn-gateway.log   (this tool logs events here)
+├── etc/
+│   └── systemd/
+│       └── system/
+│           └── vpn-gateway*.service  (systemd units for the gateway and enabled channels)
+└── opt/
+    └── vpn-gateway/
+        ├── settings/                 (channel and gateway settings, dir 0700 / files 0600)
+        ├── data/                     (generated channel configs, mode 0400/0600)
+        ├── bin/
+        │   ├── reinstall.sh          (reconfigure without updating this tool)
+        │   └── uninstall.sh          (remove services, containers, volumes, images, and files)
+        └── guide.txt                 (connection instructions, mode 0600)
 ```
 
-Detailed scheme of traffic routing between your device and Internet for each of the channels is shown below:
+Traffic flow between your device and the Internet:
 
 ```mermaid
 flowchart LR
-    Y --Shadowsocks-->                   SS --Shadowsocks-->                                      VC
-    Y --Shadowsocks-over-WebSockets-->   WS --Shadowsocks-over-WebSockets-->                      VC
-    Y --Shadowsocks with Outline VPN-->  SO --Shadowsocks with Outline VPN-->                     VC
-    Y --Cloudflare--> CN --Cloudflare--> VN --Cloudflare--> VC --Cloudflare--> CC --Cloudflare--> VC
+    Y --Shadowsocks-->                 SS --Decrypted traffic--> VC
+    Y --Shadowsocks-over-WebSockets--> WS --Decrypted traffic--> VC
+    VC --NordLynx tunnel-->            VN ---> I
 
-    VC --All the channels--> VN ---> I
-    
     Y[Your device]
     VN[NordVPN network]
-    CN[Cloudflare network]
     I[Internet]
 
     subgraph Your server
-        SS[Shadowsocks container]
-        WS[Caddy container]
-        SO[Outline container]
-        CC[Cloudflared container]
-        VC[NordVPN client]
+        subgraph Network of the gateway container
+            SS[Shadowsocks container]
+            WS[Caddy container]
+            VC[Gateway container]
+        end
     end
 ```
 
-It is important to note that whereas all the channels except Cloudflare Zero require the server to be publicly
-accessible to establish connections from your devices to the gateway, Cloudflare Zero Trust channel **can work with any
-server**, even a virtual server running locally and inaccessible from the outside.
-
 ## Maintenance
 
-While your computer connected to VPN provided with this tool, it is impossible to connect to the server (e.g. via SSH or
-to Outline Manager) because of strict firewall rules. Just disconnect VPN before such connections.
+Run these commands as `root` (`/opt/vpn-gateway` is `0700`). Retrieve connection instructions anytime with
+`cat /opt/vpn-gateway/guide.txt`. Useful commands:
 
-Instructions generated by this tool can be retrieved anytime by running ```cat /opt/vpn-gateway/guide.txt```. Important
-events and useful recommendations for the cases of loosing authorization and other problems will be available in a log
-by running ```tail -f /var/log/vpn-gateway.log```. Open ports using by this tool can be found by running
-```ss --processes --listening --tcp```.
+- `systemctl status 'vpn-gateway*'` — status of the gateway and channel services;
+- `systemctl restart vpn-gateway` — restart the gateway and re-attach channels;
+- `journalctl -u 'vpn-gateway*' -n 50` — recent service events;
+- `docker ps` — container status and tunnel health;
+- `docker exec gateway nordvpn status` — current NordVPN server and status;
+- `docker logs gateway` — tunnel and reconnection logs (`docker logs shadowsocks-ss` / `docker logs shadowsocks-ws` for channels).
 
-In order to reconfigure the gateway *without* updating this tool, just run ```/opt/vpn-gateway/bin/reinstall.sh``` as
-root. In order to reconfigure the gateway *with* updating this tool to the latest version, just repeat the 2nd and 5th
-steps of the installation guide. Upgrading Shadowsocks and Cloudflared is made during any way of reconfiguration.
+To reconfigure *without* updating this tool, run `/opt/vpn-gateway/bin/reinstall.sh` as `root`. To reconfigure *and*
+update to the latest version, repeat steps 2 and 4 above. Both paths preserve existing channel secrets/ports (delete a
+file under `/opt/vpn-gateway/settings/` before re-running to rotate its key) and update container images.
 
 ## Uninstallation
 
-In order to uninstall this tool, just run ```/opt/vpn-gateway/bin/uninstall.sh``` as root. In this case, logging out
-from NordVPN is made with a command ```nordvpn logout``` instead of ```nordvpn logout --persist-token``` your token will
-expire regardless of which token you specified (expirable in 30 days or non-expirable).
-
-Additionally, if Cloudflare Zero Trust was configured as a channel, you can delete unnecessary API Tokens created upon
-request of this tool and available [here](https://dash.cloudflare.com/profile/api-tokens) because Cloudflare set a limit
-of API Tokens.
+Run `/opt/vpn-gateway/bin/uninstall.sh` as `root` while Docker is running. It removes all systemd units, containers,
+volumes, images, and `/opt/vpn-gateway`, and revokes the NordVPN token via `nordvpn logout` (Docker itself is left
+installed).
