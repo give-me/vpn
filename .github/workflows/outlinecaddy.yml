@@ -1,44 +1,105 @@
-name: Build and Publish Caddy with Outline VPN
+name: Build and Publish Caddy with Outline
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - '*'
+    branches: [master, develop]
+    paths: ['.github/workflows/outlinecaddy.yml']
+    tags: ['outlinecaddy-[0-9]*']
+  pull_request:
+    branches: [master, develop]
+    paths: ['.github/workflows/outlinecaddy.yml']
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Also tag and push as :latest (master only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  DOCKERFILE: |
+    ARG CADDY_VERSION=2.11.9
+    FROM --platform=$BUILDPLATFORM caddy:${CADDY_VERSION}-builder-alpine AS builder
+    ARG TARGETOS TARGETARCH
+    ARG OUTLINECADDY_VERSION=2606848229bf965ad3781ee38d033f6d0b9d3186
+    RUN --mount=type=cache,target=/go/pkg/mod \
+        --mount=type=cache,target=/root/.cache/go-build \
+        XCADDY_SETCAP=0 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+        xcaddy build --with "golang.getoutline.org/tunnel-server/outlinecaddy@${OUTLINECADDY_VERSION}"
+    FROM caddy:${CADDY_VERSION}-alpine
+    COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 
 jobs:
-
-  build:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: outlinecaddy-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
-      - name: Create Dockerfile
+      - run: printf '%s\n' "$DOCKERFILE" > Dockerfile
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: outlinecaddy:ci
+          cache-from: type=gha,scope=outlinecaddy-amd64
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=outlinecaddy-amd64' || '' }}
+      - name: Smoke-test image
         run: |
-          cat << 'EOF' > Dockerfile
-          ARG version=2
-          FROM caddy:$version-builder AS builder
-          RUN xcaddy build --with github.com/Jigsaw-Code/outline-ss-server/outlinecaddy
-          FROM caddy:$version
-          COPY --from=builder /usr/bin/caddy /usr/bin/caddy
-          EOF
+          caps="$(docker run --rm --entrypoint getcap outlinecaddy:ci /usr/bin/caddy)"
+          test -z "$caps"
+          mods="$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true outlinecaddy:ci caddy list-modules)"
+          grep -Fxq 'outline' <<< "$mods"
+          grep -Fxq 'http.handlers.websocket2layer4' <<< "$mods"
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+  publish:
+    needs: test
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/master' ||
+       startsWith(github.ref, 'refs/tags/outlinecaddy-') ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: outlinecaddy-publish
+      cancel-in-progress: false
+
+    steps:
+      - run: printf '%s\n' "$DOCKERFILE" > Dockerfile
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.TOKEN_CR }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/outlinecaddy
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.latest) }}
+            type=match,pattern=^outlinecaddy-(\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)$,group=1
+            type=sha,format=short
+      - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/outlinecaddy:latest
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=gha,scope=outlinecaddy-publish
+            type=gha,scope=outlinecaddy-amd64
+          cache-to: type=gha,mode=max,scope=outlinecaddy-publish
