@@ -1,8 +1,8 @@
-# Git
-.git
+# OS / IDE
+.DS_Store
+.idea/
+*.swp
 
-# MacOS
-**/.DS_Store
-
-# IntelliJ IDEA
-.idea/*
+# Testing
+test.env
+test.log
