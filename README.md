@@ -45,9 +45,12 @@ publishes ports directly via netfilter, bypassing host firewalls such as UFW:
 
 - `gateway` holds the NordVPN client (NordLynx) with its kill switch, minimal Linux capabilities, and an `nftables`
   leak guard (dropping IPv6, unsolicited `nordlynx` ingress, `invalid`/`untracked` and private-range egress, and
-  outbound-initiated traffic on allowlisted ports), so host SSH is never blocked. A monitor loop checks tunnel
-  connectivity every 15 seconds, re-authenticates only when logged out, reconnects when needed, and exits as a last
-  resort for `systemd` to restart.
+  outbound-initiated traffic on allowlisted ports), so host SSH is never blocked. On connect and reconnect, if target
+  sites are configured in `/opt/vpn-gateway/settings/gateway`, it verifies HTTP `2xx`/`3xx` reachability through the
+  tunnel and reconnects to another NordVPN server if needed (up to 10 total attempts within a 120-second budget,
+  stopping early on NordVPN rate limits; if the tunnel is still working, keeps it up with a log warning, otherwise
+  backs off 60 seconds when rate-limited). A monitor loop checks tunnel connectivity every 15 seconds, re-authenticates
+  only when logged out, reconnects when needed, and exits as a last resort for `systemd` to restart.
 - Enabled channels (`shadowsocks-ss`, `shadowsocks-ws`) run read-only as unprivileged user `65534` with all Linux
   capabilities dropped inside the `gateway` container's network namespace, so their outbound traffic can reach the
   Internet through the tunnel only. `shadowsocks-ss` enables replay-attack rejection; `shadowsocks-ws` uses TLS-ALPN-01
@@ -111,7 +114,10 @@ Run these commands as `root` (`/opt/vpn-gateway` is `0700`). Retrieve connection
 
 To reconfigure *without* updating this tool, run `/opt/vpn-gateway/bin/reinstall.sh` as `root`. To reconfigure *and*
 update to the latest version, repeat steps 2 and 4 above. Both paths preserve existing channel secrets/ports (delete a
-file under `/opt/vpn-gateway/settings/` before re-running to rotate its key) and update container images.
+file under `/opt/vpn-gateway/settings/` before re-running to rotate its key) and update container images. To update
+the sites to check without reinstalling, add, edit, or remove `sites='example.com https://site.org'` (space- or
+comma-separated public domains or HTTP/HTTPS URLs; single-quoted or unquoted, not double-quoted) in
+`/opt/vpn-gateway/settings/gateway` and run `systemctl restart vpn-gateway`.
 
 ## Uninstallation
 
