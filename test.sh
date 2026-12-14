@@ -77,12 +77,22 @@ run_unit() {
   chk "validators" eval '
     is_ipv4 1.2.3.4 && ! is_ipv4 01.2.3.4 && ! is_ipv4 256.1.1.1 &&
     is_ipv4_usable 203.0.113.10 && ! is_ipv4_usable 127.0.0.1 && ! is_ipv4_usable 169.254.1.1 && ! is_ipv4_usable 224.0.0.1 &&
+    is_ipv4_public 1.1.1.1 && ! is_ipv4_public 10.0.0.1 && ! is_ipv4_public 100.64.0.1 && ! is_ipv4_public 172.16.0.1 && ! is_ipv4_public 192.168.1.1 &&
     is_hostname vpn.example.com && is_hostname vpn.example.com. && ! is_hostname 123.456 && ! is_hostname "a'\''b.com" &&
     is_port 443 && is_port 65535 && ! is_port 0 && ! is_port 65536 && ! is_port 080 &&
     is_redirect_url "https://example.com/p?a=1" && ! is_redirect_url "https://example.com/'\''x" && ! is_redirect_url "ftp://x.com" &&
     is_nordvpn_group "United States" && ! is_nordvpn_group "-evil" && ! is_nordvpn_group "bad%n" &&
     is_ws_path "abc123_.-Z" && ! is_ws_path "." && ! is_ws_path ".." && ! is_ws_path "a/b"
   '
+  eq "normalize_site_url bare domain" "$(normalize_site_url "example.com")" "https://example.com"
+  eq "normalize_site_url uppercase scheme" "$(normalize_site_url "HTTPS://Example.com/ok?a=1")" "https://Example.com/ok?a=1"
+  eq "normalize_site_url schemeless query with ://" "$(normalize_site_url "example.com/login?next=https://other.com")" "https://example.com/login?next=https://other.com"
+  eq "normalize_site_url public IPv4" "$(normalize_site_url "1.1.1.1")" "https://1.1.1.1"
+  local bad_site bad_fail=0
+  for bad_site in 127.0.0.1 10.0.0.1 100.64.0.1 169.254.169.254 "127.0x1" "169.254.169.0xfe" "http://[2001:db8::1]" localhost localhost. a.localhost SUB.LOCALHOST. "ftp://example.com" "https://example.com/'x" "https://example.com/a,b.html" "https://example.com:0" "https://example.com:080" "https://example.com:65536"; do
+    if normalize_site_url "${bad_site}" >/dev/null 2>&1; then bad "normalize_site_url rejects ${bad_site}"; bad_fail=1; fi
+  done
+  if (( ! bad_fail )); then ok "normalize_site_url rejects private, localhost, hex-IP, IPv6, and malformed targets"; fi
   printf '\r\r\n  United States  \r\n' | { prompt "Country" 2>/dev/null; [[ "${REPLY}" == "United States" ]]; }
   printf '1\r\n' | { choose "Pick" "a" "A [1]" "b" "B \$2" 2>/dev/null; [[ "${REPLY}" == "a" ]]; }
   printf '2' | { choose "Pick" "a" "A" "b" "B" 2>/dev/null; [[ "${REPLY}" == "b" ]]; }
@@ -122,6 +132,10 @@ SH
 #!/usr/bin/env bash
 while [[ "${1-}" == -* ]]; do shift; done; shift; exec "$@"
 SH
+  cat >"${gw_dir}/ping" <<'SH'
+#!/usr/bin/env bash
+[[ "${MOCK_NET_DOWN:-}" != "1" ]]
+SH
   cat >"${gw_dir}/nordvpn_mock" <<'SH'
 #!/usr/bin/env bash
 printf 'nordvpn %s\n' "$*" >>"${GW_LOG}"
@@ -132,11 +146,61 @@ case "${1-}" in
       timeout) echo "Whoops! Connection timed out."; exit 1 ;;
       token_timeout) echo "failed to refresh token: i/o timeout"; exit 1 ;;
     esac ;;
-  status) echo "Status: Disconnected" ;;
+  connect)
+    n=0
+    [[ ! -f "${GW_LOG}.n" ]] || n="$(cat "${GW_LOG}.n")"
+    n=$((n + 1))
+    printf '%s\n' "${n}" >"${GW_LOG}.n"
+    if [[ "${MOCK_RATE_LIMIT:-}" == "1" ]] || { [[ "${MOCK_RATE_LIMIT:-}" == "on_retry" ]] && (( n > 1 )); }; then
+      [[ "${MOCK_DROP_ON_FAIL:-}" != "1" ]] || rm -f -- "${GW_LOG}.st"
+      printf '\r-\r\033[31mToo many connection attempts. Wait a while before trying again.\033[0m\n'
+      exit 1
+    fi
+    if [[ "${MOCK_CONNECT_FAIL:-}" == "on_group" && -n "${2-}" ]] ||
+       { [[ "${MOCK_CONNECT_FAIL:-}" == "on_retry" ]] && (( n > 1 )); }; then
+      [[ "${MOCK_DROP_ON_FAIL:-}" != "1" ]] || rm -f -- "${GW_LOG}.st"
+      echo "Whoops! We couldn't connect you."
+      exit 1
+    fi
+    printf 'connected\n' >"${GW_LOG}.st" ;;
+  status)
+    if [[ -f "${GW_LOG}.st" && "$(cat "${GW_LOG}.st")" == "connected" ]]; then
+      printf '\r-\rStatus: Connected\n'
+    else
+      printf '\rStatus: Disconnected\n'
+    fi ;;
   allowlist) [[ "${2-}" != "add" ]] || : >"${GW_LOG}.allow" ;;
   settings)
     printf 'Technology: NORDLYNX\nFirewall: enabled\nFirewall Mark: 0xe1f1\nRouting: enabled\nLAN Discovery: disabled\nKill Switch: enabled\n'
     [[ ! -f "${GW_LOG}.allow" ]] || printf 'Allowlisted ports:\n 12345 (TCP)\n 23456 (TCP)\n 12345 (UDP)\n' ;;
+esac
+SH
+  cat >"${gw_dir}/curl" <<'SH'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"${GW_LOG}"
+url="${*: -1}"
+if [[ "${url}" == "https://1.1.1.1" || "${url}" == "https://8.8.8.8" ]]; then
+  [[ "${MOCK_NET_DOWN:-}" != "1" ]]
+  exit $?
+fi
+[[ "$*" == *"--interface if!nordlynx"* && "$*" == *"--compressed"* && "$*" == *"--max-filesize 262144"* && "$*" == *" -g "* && "$*" == *" -- ${url}" ]] || { echo "bad curl args: $*" >&2; exit 2; }
+case "${MOCK_CURL_MODE:-}" in
+  flaky)
+    if [[ ! -f "${GW_LOG}.flaky" ]]; then : >"${GW_LOG}.flaky"; printf '000'; exit 28; fi
+    printf '200' ;;
+  h2_err)
+    if [[ "$*" != *"--http1.1"* ]]; then printf '200'; exit 92; fi
+    printf '200' ;;
+  max_size) printf '200'; exit 63 ;;
+  cert_fail) printf '000'; exit 60 ;;
+  redir_fail) printf '301'; exit 47 ;;
+  code302) printf '302' ;;
+  second_fail) [[ "${url}" == *"site.org"* ]] && printf '403' || printf '200' ;;
+  always403) printf '403' ;;
+  pass_on_2)
+    if [[ -f "${GW_LOG}.n" && "$(cat "${GW_LOG}.n")" -ge 2 ]]; then printf '200'
+    else printf '403'; fi ;;
+  *) printf '200' ;;
 esac
 SH
   chmod +x -- "${gw_dir}"/*
@@ -147,8 +211,13 @@ SH
     # shellcheck source=/dev/null
     source "${gw_start}"
     SETTINGS="${tmp_dir}/gw_set"
-    printf 'token=%s\n' "$(kv_quote "tok'123")" >"${SETTINGS}"
-    [[ "$(read_token)" == "tok'123" ]]
+    # shellcheck disable=SC2034
+    STATUS="${tmp_dir}/gw.status"
+    printf 'token=%s\ntoken=%s\nsites=%s\nsites=%s\n' \
+      "$(kv_quote "oldtok")" "$(kv_quote "tok'123")" \
+      "$(kv_quote "old.example")" "$(kv_quote "example.com, example.com HTTPS://site.org/ok?secret=s1&a[0]=1 127.0.0.1 a.localhost https://bad.com:65536 SECRET_BAD_TOKEN")" >"${SETTINGS}"
+    [[ "$(read_setting token)" == "tok'123" ]]
+    if read_setting missing_key >/dev/null 2>&1; then return 1; fi
     ALLOW_TCP="12345 23456" ALLOW_UDP="12345" HOST_MTU="1460" guard
     grep -Fq 'flush table ' "${GW_NFT}"
     if [[ -d /proc/sys/net/ipv6 ]]; then grep -Fq 'meta nfproto ipv6 drop' "${GW_NFT}"; fi
@@ -164,17 +233,85 @@ SH
     grep -Fq 'ip link set dev mocketh0 mtu 1460' "${GW_LOG}"
     # shellcheck disable=SC2317,SC2329
     nordvpn() { "${gw_dir}/nordvpn_mock" "$@"; }
-    : >"${GW_LOG}"; ! MOCK_ACCT="timeout" login && ! grep -q 'nordvpn logout' "${GW_LOG}"
-    : >"${GW_LOG}"; ! MOCK_ACCT="token_timeout" login && ! grep -q 'nordvpn logout' "${GW_LOG}"
+    : >"${GW_LOG}"; if MOCK_ACCT="timeout" login || grep -q 'nordvpn logout' "${GW_LOG}"; then return 1; fi
+    : >"${GW_LOG}"; if MOCK_ACCT="token_timeout" login || grep -q 'nordvpn logout' "${GW_LOG}"; then return 1; fi
     : >"${GW_LOG}"; MOCK_ACCT="logged_out" login
-    grep -Fq 'nordvpn logout --persist-token' "${GW_LOG}" && grep -Fq "nordvpn login --token tok'123" "${GW_LOG}"
+    grep -Fq 'nordvpn logout --persist-token' "${GW_LOG}"
+    grep -Fq "nordvpn login --token tok'123" "${GW_LOG}"
     : >"${GW_LOG}"; rm -f -- "${GW_LOG}.allow"
     ALLOW_TCP="12345 23456" ALLOW_UDP="12345" configure
-    grep -Fq 'nordvpn set lan-discovery off' "${GW_LOG}" && grep -Fq 'nordvpn set routing on' "${GW_LOG}" &&
-      grep -Fq 'nordvpn allowlist add port 12345 protocol TCP' "${GW_LOG}"
+    grep -Fq 'nordvpn set lan-discovery off' "${GW_LOG}"
+    grep -Fq 'nordvpn set routing on' "${GW_LOG}"
+    grep -Fq 'nordvpn allowlist add port 12345 protocol TCP' "${GW_LOG}"
+
+    # Site loading, HTTP check, reconnect retries, strict GROUP, and rate-limit handling
+    # shellcheck disable=SC2317,SC2329
+    pause() { printf 'pause %s\n' "${1}" >>"${GW_LOG}"; }
+    local out_f="${tmp_dir}/gw.out"
+    set +o errexit +o pipefail
+    load_sites >"${out_f}" 2>&1 || return 1
+    [[ "${#SITE_URLS[@]}" -eq 2 && "${SITE_URLS[0]}" == "https://example.com" && "${SITE_URLS[1]}" == "https://site.org/ok?secret=s1&a[0]=1" ]] || return 1
+    grep -Fq "Ignoring invalid site entry in ${SETTINGS}" "${out_f}" || return 1
+    ! grep -Fq "SECRET_BAD_TOKEN" "${out_f}" || return 1
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.flaky"
+    MOCK_CURL_MODE="flaky" check_sites >"${out_f}" 2>&1 || return 1
+    [[ "$(grep -c '^curl ' "${GW_LOG}")" -eq 3 ]] || return 1
+    grep -Fq 'pause 2' "${GW_LOG}" || return 1
+    : >"${GW_LOG}"
+    MOCK_CURL_MODE="h2_err" check_sites >"${out_f}" 2>&1 || return 1
+    grep -Fq -- '--http1.1' "${GW_LOG}" || return 1
+    MOCK_CURL_MODE="max_size" check_sites >"${out_f}" 2>&1 || return 1
+    MOCK_CURL_MODE="code302" check_sites >"${out_f}" 2>&1 || return 1
+    : >"${GW_LOG}"
+    ! MOCK_CURL_MODE="cert_fail" check_sites >"${out_f}" 2>&1 || return 1
+    [[ "$(grep -c '^curl ' "${GW_LOG}")" -eq 1 ]] || return 1
+    ! MOCK_CURL_MODE="redir_fail" check_sites >"${out_f}" 2>&1 || return 1
+    ! MOCK_CURL_MODE="second_fail" check_sites >"${out_f}" 2>&1 || return 1
+    grep -Fq 'Site check failed for https://site.org (HTTP 403)' "${out_f}" || return 1
+    ! grep -Fq 'secret=s1' "${out_f}" || return 1
+    # Initial connect_once falls back on non-rate-limited GROUP error; strict retry does not
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    GROUP="Germany" MOCK_CONNECT_FAIL="on_group" connect_once >"${out_f}" 2>&1 || return 1
+    grep -Fq 'Cannot connect to Germany, try any server' "${out_f}" || return 1
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    ! GROUP="Germany" MOCK_CONNECT_FAIL="on_group" connect_once 1 >"${out_f}" 2>&1 || return 1
+    ! grep -Fq 'try any server' "${out_f}" || return 1
+    # connect() retries on blocked server and passes on attempt 2
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    GROUP="Germany" MOCK_CURL_MODE="pass_on_2" connect >"${out_f}" 2>&1 || return 1
+    grep -Fq 'Site check passed on attempt 2' "${out_f}" || return 1
+    [[ "$(grep -c '^nordvpn connect' "${GW_LOG}")" -eq 2 ]] || return 1
+    # Exhausted tries keep working tunnel; blackholed/dropped tunnel fails
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    MAX_SITE_TRIES=3 GROUP="Germany" MOCK_CURL_MODE="always403" connect >"${out_f}" 2>&1 || return 1
+    [[ "$(grep -c '^nordvpn connect' "${GW_LOG}")" -eq 3 ]] || return 1
+    grep -Fq 'Site check still failed after 3 attempt(s), keeping current tunnel' "${out_f}" || return 1
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    ! MAX_SITE_TRIES=2 GROUP="Germany" MOCK_NET_DOWN=1 MOCK_CURL_MODE="always403" connect >"${out_f}" 2>&1 || return 1
+    # Rate-limited retry stops early without any-server fallback, sets RATE_LIMITED=1, keeps working tunnel
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    MAX_SITE_TRIES=4 GROUP="Germany" MOCK_RATE_LIMIT="on_retry" MOCK_CURL_MODE="always403" connect >"${out_f}" 2>&1 || return 1
+    (( RATE_LIMITED == 1 )) || return 1
+    grep -Fq 'NordVPN rate-limited connection attempts' "${out_f}" || return 1
+    ! grep -Fq 'try any server' "${out_f}" || return 1
+    grep -Fq 'Site check still failed after 1 attempt(s), keeping current tunnel' "${out_f}" || return 1
+    [[ "$(grep -c '^nordvpn connect' "${GW_LOG}")" -eq 2 ]] || return 1
+    # Dropped tunnel on rate-limited retry returns 1 with RATE_LIMITED=1; next connect clears stale RATE_LIMITED
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    ! MAX_SITE_TRIES=4 GROUP="Germany" MOCK_RATE_LIMIT="on_retry" MOCK_DROP_ON_FAIL=1 MOCK_CURL_MODE="always403" connect >"${out_f}" 2>&1 || return 1
+    (( RATE_LIMITED == 1 )) || return 1
+    ! MOCK_ACCT="timeout" connect >"${out_f}" 2>&1 || return 1
+    (( RATE_LIMITED == 0 )) || return 1
+    # Empty SITE_URLS skips check_sites completely
+    : >"${GW_LOG}"; rm -f -- "${GW_LOG}.n" "${GW_LOG}.st"
+    printf 'token=%s\n' "$(kv_quote "tok'123")" >"${SETTINGS}"
+    load_sites >"${out_f}" 2>&1 || return 1
+    [[ "${#SITE_URLS[@]}" -eq 0 ]] || return 1
+    MOCK_CURL_MODE="always403" connect >"${out_f}" 2>&1 || return 1
+    ! grep -q '^curl ' "${GW_LOG}" || return 1
   }
   ( run_gw_test )
-  ok "embedded start.sh guard(), read_token(), login(), and configure()"
+  ok "embedded start.sh guard(), read_setting(), login(), configure(), and site checks"
 
   # 4. Dry-run installer E2E (install + 1.0 live upgrade + failure guards)
   local st="${tmp_dir}/st"
@@ -213,8 +350,10 @@ SH
 
   local r1="${tmp_dir}/r1" s1="${tmp_dir}/s1" l1="${tmp_dir}/l1"
   mkdir -p -- "${s1}"
-  run_inst "${r1}" "${s1}" "${l1}" "Nvpn.example.com"$'\n'"YY1"$'\n'"8443"$'\n'"YY1"$'\n'"Y1"$'\n'"https://example.org/ok"$'\n'"tok12345"$'\n'"YUnited States"$'\n' || { cat "${l1}.out" >&2; exit 1; }
+  run_inst "${r1}" "${s1}" "${l1}" "Nvpn.example.com"$'\n'"YY1"$'\n'"8443"$'\n'"YY1"$'\n'"Y1"$'\n'"https://example.org/ok"$'\n'"tok12345"$'\n'"YUnited States"$'\n'"Yexample.com, https://site.org/ok"$'\n' || { cat "${l1}.out" >&2; exit 1; }
   eq "E2E A: domain" "$(cat "${r1}/settings/public")" "vpn.example.com"
+  has_s "E2E A: sites saved in gateway settings" "$(cat "${r1}/settings/gateway")" "sites='https://example.com https://site.org/ok'"
+  has_s "E2E A: guide lists sites to check" "$(cat "${r1}/guide.txt")" "sites to check: https://example.com, https://site.org/ok"
   has_s "E2E A: SS replay reject" "$(cat "${r1}/data/shadowsocks-ss.json")" "policy: reject"
   has_s "E2E A: WS persist: false" "$(cat "${r1}/data/shadowsocks-ws.json")" "persist: false"
   has_s "E2E A: WS redirect" "$(cat "${r1}/data/shadowsocks-ws.json")" "https://example.org/ok"
@@ -247,28 +386,44 @@ SH
     "$(mode_of "${r1}")/$(mode_of "${r1}/settings/gateway")/$(mode_of "${r1}/data/shadowsocks-ss.json")/$(mode_of "${r1}/data/shadowsocks-ws.json")/$(mode_of "${r1}/guide.txt")/$(mode_of "${r1}/bin/reinstall.sh")/$(mode_of "${r1}/bin/uninstall.sh")" \
     "700/600/400/400/600/700/700"
 
-  # Scenario B: 1.0 live upgrade (0644 -> 0600, preserve SS secret, remove disabled WS)
+  # Scenario B: 1.0 live upgrade (0644 -> 0600, preserve SS secret, remove disabled WS and disabled sites)
   chmod -- 644 "${r1}/settings/shadowsocks-ss" "${r1}/settings/shadowsocks-ws" "${r1}/settings/gateway"
   local orig_sec l1b="${tmp_dir}/l1b"
   orig_sec="$(grep '^secret=' "${r1}/settings/shadowsocks-ss")"
   : >"${l1b}.logged_in"
-  run_inst "${r1}" "${s1}" "${l1b}" "YYNN" || { cat "${l1b}.out" >&2; exit 1; }
+  run_inst "${r1}" "${s1}" "${l1b}" "YYNNNN" || { cat "${l1b}.out" >&2; exit 1; }
   eq "E2E B: tightened SS mode" "$(mode_of "${r1}/settings/shadowsocks-ss")" "600"
   eq "E2E B: preserved SS secret" "$(grep '^secret=' "${r1}/settings/shadowsocks-ss")" "${orig_sec}"
   chk "E2E B: removed disabled WS" test ! -e "${r1}/settings/shadowsocks-ws" -a ! -e "${r1}/data/shadowsocks-ws.json" -a ! -e "${s1}/vpn-gateway-shadowsocks-ws.service"
+  if ! grep -q "^sites=" "${r1}/settings/gateway"; then
+    ok "E2E B: removed disabled sites"
+  else
+    bad "E2E B: removed disabled sites"
+  fi
 
-  # Scenarios C, D, E: 0-channel fail, busy 443 skip, corrupted gateway settings non-destructive abort
+  # Scenarios C, D, D2, E: 0-channel fail, busy 443 skip, default 404 + keep sites, corrupted settings abort
   mkdir -p -- "${tmp_dir}/s2" "${tmp_dir}/s3" "${tmp_dir}/r4/settings" "${tmp_dir}/r4/data" "${tmp_dir}/s4"
   if run_inst "${tmp_dir}/r2" "${tmp_dir}/s2" "${tmp_dir}/l2" "Nvpn.example.com"$'\n'"NN"; then bad "E2E C"
   else has_s "E2E C: 0 channels fail fast" "$(cat "${tmp_dir}/l2.out")" "At least one channel must be enabled"; fi
 
-  MOCK_BUSY_PORT=443 run_inst "${tmp_dir}/r3" "${tmp_dir}/s3" "${tmp_dir}/l3" "Nvpn.example.com"$'\n'"YNtok99999"$'\n'"N" || { cat "${tmp_dir}/l3.out" >&2; exit 1; }
+  MOCK_BUSY_PORT=443 run_inst "${tmp_dir}/r3" "${tmp_dir}/s3" "${tmp_dir}/l3" "Nvpn.example.com"$'\n'"YNtok99999"$'\n'"NN" || { cat "${tmp_dir}/l3.out" >&2; exit 1; }
   chk "E2E D: busy 443 skips WS" test -f "${tmp_dir}/r3/data/shadowsocks-ss.json" -a ! -e "${tmp_dir}/r3/data/shadowsocks-ws.json"
 
-  # Default WS fallback 404 when custom status code is declined
+  # Default WS fallback 404 when custom status code is declined + preserve/tighten/replace sites on reinstall
   mkdir -p -- "${tmp_dir}/s3w"
-  run_inst "${tmp_dir}/r3w" "${tmp_dir}/s3w" "${tmp_dir}/l3w" "Nvpn.example.com"$'\n'"NYNNtok88888"$'\n'"N" || { cat "${tmp_dir}/l3w.out" >&2; exit 1; }
+  run_inst "${tmp_dir}/r3w" "${tmp_dir}/s3w" "${tmp_dir}/l3w" "Nvpn.example.com"$'\n'"NYNNtok88888"$'\n'"NY127.0.0.1"$'\n'"example.com, example.com"$'\n' || { cat "${tmp_dir}/l3w.out" >&2; exit 1; }
   has_s "E2E D2: WS default 404 fallback" "$(cat "${tmp_dir}/r3w/data/shadowsocks-ws.json")" "status_code: 404"
+  has_s "E2E D2: reprompt & dedupe sites" "$(cat "${tmp_dir}/r3w/settings/gateway")" "sites='https://example.com'"
+  chmod -- 644 "${tmp_dir}/r3w/settings/gateway"
+  : >"${tmp_dir}/l3w2.logged_in"
+  run_inst "${tmp_dir}/r3w" "${tmp_dir}/s3w" "${tmp_dir}/l3w2" "YNYNNNY" || { cat "${tmp_dir}/l3w2.out" >&2; exit 1; }
+  eq "E2E D2: reinstall preserved & tightened sites" "$(grep '^sites=' "${tmp_dir}/r3w/settings/gateway")/$(mode_of "${tmp_dir}/r3w/settings/gateway")" "sites='https://example.com'/600"
+  : >"${tmp_dir}/l3w3.logged_in"
+  run_inst "${tmp_dir}/r3w" "${tmp_dir}/s3w" "${tmp_dir}/l3w3" "YNYNNNNYsite.org"$'\n' || { cat "${tmp_dir}/l3w3.out" >&2; exit 1; }
+  eq "E2E D2: reinstall replaced sites" "$(grep '^sites=' "${tmp_dir}/r3w/settings/gateway")" "sites='https://site.org'"
+  if run_inst "${tmp_dir}/r3w" "${tmp_dir}/s3w" "${tmp_dir}/l3w4" "YNYNN"; then bad "E2E D2: mid-install abort"
+  else eq "E2E D2: post-login abort preserves sites" "$(grep '^sites=' "${tmp_dir}/r3w/settings/gateway")" "sites='https://site.org'"; fi
+  has_s "E2E D: guide lists none when disabled" "$(cat "${tmp_dir}/r3/guide.txt")" "sites to check: none"
 
   printf 'vpn.example.com\n' >"${tmp_dir}/r4/settings/public"
   printf 'bad_key=oops\n' >"${tmp_dir}/r4/settings/gateway"
@@ -281,6 +436,20 @@ SH
       bad "E2E E: abort preserves live WS and skips stop"
     fi
   fi
+  printf "token='validtok'\nsites='http://127.0.0.1/bad'\n" >"${tmp_dir}/r4/settings/gateway"
+  if run_inst "${tmp_dir}/r4" "${tmp_dir}/s4" "${tmp_dir}/l4b" "YYNN"; then bad "E2E E2"
+  else
+    if [[ -f "${tmp_dir}/r4/data/shadowsocks-ws.json" ]] && ! grep -q "systemctl stop" "${tmp_dir}/l4b" &&
+      grep -Fq "Corrupted site check settings" "${tmp_dir}/l4b.out"; then
+      ok "E2E E2: corrupted sites aborts before stop"
+    else
+      bad "E2E E2: corrupted sites aborts before stop"
+    fi
+  fi
+  rm -f -- "${tmp_dir}/r4/settings/gateway"
+  ln -s "${tmp_dir}/r4/settings/public" "${tmp_dir}/r4/settings/gateway"
+  if run_inst "${tmp_dir}/r4" "${tmp_dir}/s4" "${tmp_dir}/l4c" "YYNN"; then bad "E2E E3"
+  else has_s "E2E E3: symlink settings rejected" "$(cat "${tmp_dir}/l4c.out")" "Settings path must be a regular file"; fi
 
   printf '\nSummary: %d passed, %d failed\n' "${pass}" "${fail}"
   (( fail == 0 ))
@@ -303,17 +472,6 @@ LOG_FILE="${SCRIPT_DIR}/test.log"
 : >>"${ENV_FILE}"
 : >"${LOG_FILE}"
 chmod -- 600 "${ENV_FILE}" "${LOG_FILE}"
-mask_log() {
-  local line
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    printf '%s\n' "${line}"
-    if [[ "${line}" == *ss://* || "${line}" == *ssconf://* ]]; then
-      line="$(sed -E 's|ss://[^[:space:]#]+|ss://***|g; s|ssconf://[^[:space:]#]+|ssconf://***|g' <<<"${line}")"
-    fi
-    printf '%s\n' "${line}" >>"${LOG_FILE}"
-  done
-}
-exec > >(mask_log) 2>&1
 
 kv_quote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "${s}"; }
 
@@ -343,6 +501,10 @@ setting() {
 }
 
 VM="${VM-}" TOKEN="${TOKEN-}" DOMAIN="${DOMAIN-}"
+CHECK_SITES="${CHECK_SITES-}"
+CHECK_SITES="${CHECK_SITES//[$'\r\n']/ }"
+CHECK_SITES="${CHECK_SITES#"${CHECK_SITES%%[![:space:]]*}"}"
+CHECK_SITES="${CHECK_SITES%"${CHECK_SITES##*[![:space:]]}"}"
 setting VM    "Virtual machine as user@host"
 setting TOKEN "NordVPN token" 1
 if [[ "${CHANNELS}" == *" ws "* ]]; then
@@ -353,10 +515,26 @@ if [[ "${CHANNELS}" == *" ws "* ]]; then
   }
 fi
 
+mask_log() {
+  local line
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    printf '%s\n' "${line}"
+    if [[ -n "${TOKEN-}" && "${line}" == *"${TOKEN}"* ]]; then
+      line="${line//"${TOKEN}"/***}"
+    fi
+    if [[ "${line}" == *ss://* || "${line}" == *ssconf://* ]]; then
+      line="$(LC_ALL=C sed -E 's|ss://[^[:space:]#]+|ss://***|g; s|ssconf://[^[:space:]#]+|ssconf://***|g' <<<"${line}")"
+    fi
+    printf '%s\n' "${line}" >&3
+  done 3>>"${LOG_FILE}"
+}
+
+run_live() {
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "${VM}")
 SSH_N=(ssh -n -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "${VM}")
 SSH_CLEANUP=(ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=5 "${VM}")
 REMOTE_SCRIPT=""
+# shellcheck disable=SC2317,SC2329
 cleanup_remote() {
   [[ -z "${REMOTE_SCRIPT}" ]] || "${SSH_CLEANUP[@]}" \
     "sudo --non-interactive rm --force -- $(printf '%q' "${REMOTE_SCRIPT}")" >/dev/null 2>&1 || :
@@ -373,6 +551,7 @@ if [[ "${CHANNELS}" == *" ws "* ]]; then answers="N${DOMAIN}"$'\n'; else answers
 if [[ "${CHANNELS}" == *" ss "* ]]; then answers+="YN"; else answers+="N"; fi
 if [[ "${CHANNELS}" == *" ws "* ]]; then answers+="YNN"; fi
 answers+="${TOKEN}"$'\n'"N"
+if [[ -n "${CHECK_SITES-}" ]]; then answers+="Y${CHECK_SITES}"$'\n'; else answers+="N"; fi
 
 # Reset prior installation cleanly (preserve shadowsocks-ws volume for ACME rate limits)
 "${SSH[@]}" "sudo --non-interactive env ROOT=$(kv_quote "${ROOT}") bash -s" <<'EOL'
@@ -405,11 +584,15 @@ re_answers="Y"
 if [[ "${CHANNELS}" == *" ss "* ]]; then re_answers+="Y"; else re_answers+="N"; fi
 if [[ "${CHANNELS}" == *" ws "* ]]; then re_answers+="YNN"; fi
 re_answers+="N"
+if [[ -n "${CHECK_SITES-}" ]]; then re_answers+="Y"; else re_answers+="N"; fi
 
+local has_sites=0
+[[ -z "${CHECK_SITES-}" ]] || has_sites=1
 "${SSH[@]}" "sudo --non-interactive env \
   CHANNELS=$(kv_quote "${CHANNELS}") \
   DOMAIN=$(kv_quote "${DOMAIN}") \
   ROOT=$(kv_quote "${ROOT}") \
+  HAS_CHECK_SITES=${has_sites} \
   RE_ANSWERS=$(kv_quote "${re_answers}") \
   TEST_UNINSTALL=$(kv_quote "${TEST_UNINSTALL:-0}") \
   bash -s" <<'EOL'
@@ -566,6 +749,16 @@ check_channels
 [[ "$(stat -c '%a' "${ROOT}")" == "700" && "$(stat -c '%a' "${ROOT}/settings/gateway")" == "600" && "$(stat -c '%a' "${ROOT}/guide.txt")" == "600" ]] || { echo "FAIL: permissions"; exit 1; }
 if [[ "${CHANNELS}" == *" ss "* ]]; then [[ "$(stat -c '%a' "${ROOT}/data/shadowsocks-ss.json")" == "400" && "$(docker exec shadowsocks-ss id -u)" == "65534" ]] || { echo "FAIL: ss perms/uid"; exit 1; }; fi
 if [[ "${CHANNELS}" == *" ws "* ]]; then [[ "$(stat -c '%a' "${ROOT}/data/shadowsocks-ws.json")" == "400" && "$(docker exec shadowsocks-ws id -u)" == "65534" ]] || { echo "FAIL: ws perms/uid"; exit 1; }; fi
+if [[ "${HAS_CHECK_SITES}" == "1" ]]; then
+  if ! { grep --quiet '^sites=' "${ROOT}/settings/gateway" && grep --quiet 'sites to check:' "${ROOT}/guide.txt"; }; then
+    echo "FAIL: site check config"; exit 1
+  fi
+  if docker logs gateway 2>&1 | grep --quiet --extended-regexp 'Site check still failed|Ignoring invalid site entry'; then
+    echo "FAIL: site check did not succeed"; docker logs --tail 20 gateway || :; exit 1
+  fi
+else
+  ! grep --quiet '^sites=' "${ROOT}/settings/gateway" || { echo "FAIL: unexpected sites in gateway settings"; exit 1; }
+fi
 bash -n "${ROOT}/bin/reinstall.sh" && sh -n "${ROOT}/bin/uninstall.sh"
 docker exec gateway nft list table inet gateway >/dev/null 2>&1 || docker exec gateway nft list table ip gateway >/dev/null
 echo "OK: permissions and leak guard"
@@ -602,3 +795,6 @@ fi
 
 echo "OK: all"
 EOL
+}
+
+run_live 2>&1 | mask_log
