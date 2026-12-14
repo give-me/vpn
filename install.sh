@@ -115,9 +115,11 @@ cleanup() {
 }
 
 has() { command -v "${1}" >/dev/null 2>&1; }
+join_comma() { local s=""; printf -v s ', %s' "$@"; printf '%s' "${s#, }"; }
 
 write_atomic() {
   local dst="${1}" mode="${2}" owner="${3-}" tmp
+  [[ ! -L "${dst}" && ( ! -e "${dst}" || -f "${dst}" ) ]] || return 1
   tmp="$(mktemp "$(dirname -- "${dst}")/.${TITLE}.XXXXXX")"
   CLEANUP_PATHS+=("${tmp}")
   if ! cat >"${tmp}" || { [[ -n "${owner}" ]] && ! chown -- "${owner}" "${tmp}"; } ||
@@ -131,11 +133,12 @@ kv_quote()   { local s=${1//\'/\'\\\'\'}; printf "'%s'" "${s}"; }
 yaml_quote() { local s=${1//\'/\'\'}; printf "'%s'" "${s}"; }
 
 load_kv() {
-  local file="${1}" line key val allowed k
+  local file="${1}" line trimmed key val allowed k
   shift
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
-    [[ -n "${line}" && "${line}" != \#* ]] || continue
+    trimmed="${line#"${line%%[! $'\t']*}"}"
+    [[ -n "${trimmed}" && "${trimmed}" != \#* ]] || continue
     [[ "${line}" == *=* ]] || error "Invalid setting line in ${file}"
     key="${line%%=*}" val="${line#*=}" allowed=0
     for k in "$@"; do if [[ "${key}" == "${k}" ]]; then allowed=1; break; fi; done
@@ -153,6 +156,13 @@ is_ipv4() {
 is_ipv4_usable() {
   local a="${1%%.*}" rest="${1#*.}"
   is_ipv4 "${1}" && (( a >= 1 && a != 127 && a < 224 )) && (( a != 169 || ${rest%%.*} != 254 ))
+}
+
+is_ipv4_public() {
+  local a="${1%%.*}" rest="${1#*.}" b
+  b="${rest%%.*}"
+  is_ipv4_usable "${1}" && (( a != 10 )) && (( a != 100 || b < 64 || b > 127 )) &&
+    (( a != 172 || b < 16 || b > 31 )) && (( a != 192 || b != 168 ))
 }
 
 is_hostname() {
@@ -174,6 +184,27 @@ is_redirect_url() {
 
 is_nordvpn_group() { local LC_ALL=C; [[ "${1}" =~ ^[A-Za-z0-9][A-Za-z0-9_\ -]{0,63}$ ]]; }
 is_ws_path()       { local LC_ALL=C; [[ "${1}" != "." && "${1}" != ".." && "${1}" =~ ^[A-Za-z0-9._-]+$ ]]; }
+
+normalize_site_url() {
+  local LC_ALL=C raw="${1}" url host="" scheme=""
+  if [[ "${raw}" =~ ^[^/?#]*:// ]]; then
+    scheme="${raw%%://*}"
+    case "${scheme}" in [Hh][Tt][Tt][Pp]) scheme="http" ;; [Hh][Tt][Tt][Pp][Ss]) scheme="https" ;; esac
+    url="${scheme}://${raw#*://}"
+  else
+    url="https://${raw}"
+  fi
+  [[ "${url}" =~ ^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?)(:([1-9][0-9]{0,4}))?([/?#][!-~]*)?$ ]] || return 1
+  [[ "${url}" != *[\'\"\\,]* ]] || return 1
+  host="${BASH_REMATCH[1]}"
+  [[ -z "${BASH_REMATCH[4]-}" ]] || (( 10#${BASH_REMATCH[4]} <= 65535 )) || return 1
+  if is_ipv4 "${host}"; then is_ipv4_public "${host}" || return 1
+  else
+    case "${host%.}" in [Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|*.[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]) return 1 ;; esac
+    is_hostname "${host}" && [[ "${host%.}" =~ \.[A-Za-z][A-Za-z0-9-]*$ ]] || return 1
+  fi
+  printf '%s' "${url}"
+}
 
 install_docker() {
   if ! has docker; then
@@ -293,10 +324,14 @@ EOL
 }
 
 write_gateway_start_script() {
-  cat >"${1}" <<'EOL'
+  {
+    cat <<'EOL'
 #!/bin/bash
 set -o nounset
 STATUS="/run/vpn.status" SETTINGS="/settings" SLEEP_PID=""
+MAX_SITE_TRIES=10 RATE_LIMITED=0
+SITE_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+SITE_URLS=()
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') ${1}"; }
 
@@ -316,15 +351,14 @@ nordvpn() { timeout --foreground --signal=INT --kill-after=5s "${TIMEOUT:-60}s" 
 apply()   { local out; out="$(nordvpn "$@" 2>&1)" || grep --quiet --ignore-case "already" <<<"${out}" || { log "Cannot apply '$*': ${out}"; return 1; }; }
 verify()  { grep --quiet --ignore-case -- "${2}" <<<"${1}" || { log "Cannot verify '${2}'"; cleanup_gw 1; }; }
 
-read_token() {
-  local line val=""
-  [[ -r "${SETTINGS}" ]] || return 1
+read_setting() {
+  local key="${1}" line val=""
+  [[ -f "${SETTINGS}" && -r "${SETTINGS}" ]] || return 1
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
-    [[ "${line}" == token=* ]] || continue
-    val="${line#token=}"
+    [[ "${line}" == "${key}="* ]] || continue
+    val="${line#"${key}="}"
     if [[ "${val}" == \'*\' ]]; then val="${val#\'}"; val="${val%\'}"; val=${val//\'\\\'\'/\'}; fi
-    break
   done <"${SETTINGS}"
   [[ -n "${val}" ]] && printf '%s' "${val}"
 }
@@ -436,7 +470,7 @@ login() {
       return 1
     fi
     log "Log in again"
-    token="$(read_token)" || { log "Cannot read NordVPN token from ${SETTINGS}"; return 1; }
+    token="$(read_setting token)" || { log "Cannot read NordVPN token from ${SETTINGS}"; return 1; }
     nordvpn logout --persist-token >/dev/null 2>&1 || :
     if ! answer="$(nordvpn login --token "${token}" 2>&1)"; then
       log "Cannot log in: ${answer}"
@@ -447,14 +481,104 @@ login() {
   apply set autoconnect off || return 1
 }
 
-connect() {
-  status connecting || return 1
-  login || return 1
+EOL
+    declare -f is_ipv4 is_ipv4_usable is_ipv4_public is_hostname normalize_site_url
+    cat <<'EOL'
+
+load_sites() {
+  local raw tok url
+  local -a tokens=()
+  SITE_URLS=()
+  raw="$(read_setting sites 2>/dev/null || :)"
+  IFS=$', \t' read -ra tokens <<<"${raw}"
+  for tok in ${tokens[@]+"${tokens[@]}"}; do
+    [[ -n "${tok}" ]] || continue
+    if url="$(normalize_site_url "${tok}")"; then
+      if [[ " ${SITE_URLS[*]-} " != *" ${url} "* ]]; then SITE_URLS+=("${url}"); fi
+    else
+      log "Ignoring invalid site entry in ${SETTINGS}"
+    fi
+  done
+}
+
+check_sites() {
+  local deadline="${1-}" url rest origin code rc attempt
+  local -a extra
+  for url in ${SITE_URLS[@]+"${SITE_URLS[@]}"}; do
+    [[ -z "${deadline}" ]] || (( SECONDS < deadline )) || return 1
+    rest="${url#*://}"
+    origin="${url%%://*}://${rest%%[/?#]*}"
+    extra=()
+    for attempt in 1 2; do
+      rc=0
+      code="$(RES_OPTIONS="timeout:2 attempts:2" curl -4 -g -sS -L --max-redirs 10 \
+        --compressed -b "" --max-filesize 262144 --interface if!nordlynx \
+        --proto =http,https --proto-redir =http,https --connect-timeout 5 -m 10 \
+        -A "${SITE_UA}" ${extra[@]+"${extra[@]}"} -o /dev/null -w '%{http_code}' -- "${url}" 2>/dev/null)" || rc=$?
+      code="${code:-000}"
+      if { (( rc == 0 )) && [[ "${code}" =~ ^[23][0-9][0-9]$ ]]; } || { (( rc == 63 )) && [[ "${code}" =~ ^2[0-9][0-9]$ ]]; }; then
+        break
+      fi
+      if (( attempt == 1 )) && [[ "${rc}" =~ ^(6|7|16|18|28|35|52|55|56|92)$ ]]; then
+        if [[ "${rc}" == "16" || "${rc}" == "92" ]]; then extra=(--http1.1); fi
+        pause 2; continue
+      fi
+      if (( rc != 0 )); then log "Site check failed for ${origin} (curl ${rc}, HTTP ${code})"
+      else log "Site check failed for ${origin} (HTTP ${code})"; fi
+      return 1
+    done
+  done
+  return 0
+}
+
+nv_connect() {
+  local out="" clean="" rc=0
+  RATE_LIMITED=0
+  out="$(TIMEOUT=120 nordvpn connect "$@" 2>&1)" || rc=$?
+  clean="$(tr '\r' '\n' <<<"${out}" | LC_ALL=C sed 's/\x1B\[[0-?]*[ -/]*[@-~]//g; s/\x1B(B//g; s/\x0F//g; /^[[:space:]]*$/d')"
+  [[ -z "${clean}" ]] || printf '%s\n' "${clean}"
+  if (( rc != 0 )) && grep --quiet --ignore-case --extended-regexp \
+    "too many (connection )?(attempts|requests|sessions)|rate[- ]?limit|session limit|limit reached|wait a (while|few|moment)|please wait|try again (later|in )" \
+    <<<"${clean}"; then
+    RATE_LIMITED=1
+    log "NordVPN rate-limited connection attempts"
+  fi
+  return "${rc}"
+}
+
+connect_once() {
+  local strict="${1:-0}"
   if [[ -n "${GROUP:-}" && "${GROUP}" != -* ]]; then
-    TIMEOUT=120 nordvpn connect "${GROUP}" && return 0
+    nv_connect "${GROUP}" && return 0
+    (( ! RATE_LIMITED && ! strict )) || return 1
     log "Cannot connect to ${GROUP}, try any server"
   fi
-  TIMEOUT=120 nordvpn connect
+  nv_connect
+}
+
+connect() {
+  RATE_LIMITED=0
+  status connecting || return 1
+  login || return 1
+  connect_once || return 1
+  (( ${#SITE_URLS[@]} > 0 )) || return 0
+  local try=1 deadline=$((SECONDS + 120))
+  while :; do
+    if check_sites "${deadline}"; then
+      (( try == 1 )) || log "Site check passed on attempt ${try}"
+      return 0
+    fi
+    (( try < MAX_SITE_TRIES && SECONDS < deadline )) || break
+    log "Reconnecting to another server (attempt $((try + 1))/${MAX_SITE_TRIES})"
+    pause 5
+    connect_once 1 || break
+    try=$((try + 1))
+  done
+  if check; then
+    log "Site check still failed after ${try} attempt(s), keeping current tunnel"
+    return 0
+  fi
+  return 1
 }
 
 check() {
@@ -471,7 +595,7 @@ main_gw() {
   # One-off commands
   if [[ "${1:-run}" == "login-file" ]]; then
     local token rc=0
-    token="$(read_token)" || { echo "Cannot read NordVPN token from ${SETTINGS}" >&2; cleanup_gw 1; }
+    token="$(read_setting token)" || { echo "Cannot read NordVPN token from ${SETTINGS}" >&2; cleanup_gw 1; }
     nordvpn logout --persist-token >/dev/null 2>&1 || :
     TIMEOUT=120 nordvpn login --token "${token}" || rc=$?
     cleanup_gw "${rc}"
@@ -483,7 +607,8 @@ main_gw() {
   # The service
   trap 'cleanup_gw 0' TERM INT
   configure
-  connect || log "Cannot connect, keep trying"
+  load_sites
+  connect || { log "Cannot connect, keep trying"; (( ! RATE_LIMITED )) || pause 60; }
   local failures=0 healthy=0 was_healthy log_file
   while :; do
     for log_file in /var/log/nordvpn/*.log; do
@@ -509,12 +634,15 @@ main_gw() {
     fi
     log "The tunnel is down (recovery attempt ${failures})"
     if (( failures > 2 )); then TIMEOUT=15 nordvpn disconnect >/dev/null 2>&1 || :; fi
-    connect || pause 30
+    if ! connect; then
+      if (( RATE_LIMITED )); then pause 60; else pause 30; fi
+    fi
   done
 }
 
 if [[ -z "${BASH_SOURCE[0]-}" || "${BASH_SOURCE[0]}" == "${0}" ]]; then main_gw "$@"; fi
 EOL
+  } >"${1}"
   chmod -- 755 "${1}"
 }
 
@@ -558,11 +686,18 @@ main() {
   DOCKER="$(command -v docker)"
   "${DOCKER}" info >/dev/null 2>&1 || error "Docker is not running, start it first and re-run"
   "${DOCKER}" pull "${YQ_IMAGE}"
+  local f
+  for f in "${ROOT}" "${ROOT}/bin" "${ROOT}/settings" "${ROOT}/data"; do
+    [[ ! -L "${f}" ]] || error "Refusing to follow symlink: ${f}"
+  done
   mkdir --parents -- "${ROOT}"/{bin,settings,data}
   chmod -- 700 "${ROOT}" "${ROOT}/bin" "${ROOT}/settings" "${ROOT}/data"
-  local f
   for f in "${ROOT}/settings/public" "${ROOT}/settings/${SS_ID}" "${ROOT}/settings/${WS_ID}" "${ROOT}/settings/${NV_ID}"; do
-    [[ ! -f "${f}" ]] || chmod -- 600 "${f}"
+    if [[ -L "${f}" || ( -e "${f}" && ! -f "${f}" ) ]]; then
+      error "Settings path must be a regular file: ${f}"
+    elif [[ -f "${f}" ]]; then
+      chmod -- 600 "${f}"
+    fi
   done
 
   ############################
@@ -818,8 +953,17 @@ EOL
   #######################################
 
   # Validate existing gateway settings before stopping services or modifying live state
-  local token="" tmp_token
-  if [[ -f "${ROOT}/settings/${NV_ID}" ]]; then load_kv "${ROOT}/settings/${NV_ID}" token; fi
+  local token="" sites="" tmp_token site_tok site_norm
+  local -a existing_sites=() site_tokens=()
+  if [[ -f "${ROOT}/settings/${NV_ID}" ]]; then
+    load_kv "${ROOT}/settings/${NV_ID}" token sites
+    IFS=$', \t' read -ra site_tokens <<<"${sites}"
+    for site_tok in ${site_tokens[@]+"${site_tokens[@]}"}; do
+      [[ -n "${site_tok}" ]] || continue
+      site_norm="$(normalize_site_url "${site_tok}")" || error "Corrupted site check settings in ${ROOT}/settings/${NV_ID}"
+      if [[ " ${existing_sites[*]-} " != *" ${site_norm} "* ]]; then existing_sites+=("${site_norm}"); fi
+    done
+  fi
 
   # Build NordVPN gateway image
   local build previous current
@@ -852,7 +996,7 @@ EOL
 
   # Authenticate with NordVPN and keep settings/gateway in sync with the volume
   clear_screen
-  local login_tried=0
+  local login_tried=0 gw_settings
   while [[ -z "${token}" ]] || ! nordvpn account >/dev/null 2>&1; do
     if (( login_tried )) && [[ -n "${token}" ]]; then
       warn "NordVPN account verification still fails after login"
@@ -870,10 +1014,15 @@ EOL
     printf 'token=%s\n' "$(kv_quote "${token}")" >"${tmp_token}"
     chmod -- 600 "${tmp_token}"
     login_tried=1
-    if ! nordvpn --token-file "${tmp_token}" login-file; then token=""; login_tried=0; fi
+    if nordvpn --token-file "${tmp_token}" login-file; then
+      gw_settings="token=$(kv_quote "${token}")"
+      if (( ${#existing_sites[@]} > 0 )); then gw_settings+=$'\n'"sites=$(kv_quote "${existing_sites[*]}")"; fi
+      write_atomic "${ROOT}/settings/${NV_ID}" 600 <<<"${gw_settings}"
+    else
+      token=""; login_tried=0
+    fi
     rm --force -- "${tmp_token}"
   done
-  write_atomic "${ROOT}/settings/${NV_ID}" 600 <<<"token=$(kv_quote "${token}")"
 
   clear_screen
   local group=""
@@ -885,9 +1034,42 @@ EOL
       warn "${REPLY} is not a valid country or group"
     done
   fi
-  GUIDE+="$(info "NordVPN has been configured:")"$'\n'"$(info "- prior country or group:" "${group:-none}")"$'\n\n'
+
+  local site_bad ask_sites=0 sites_summary="none"
+  local -a site_list=()
+  if (( ${#existing_sites[@]} > 0 )); then
+    note "Sites to check (specified before):" "$(join_comma "${existing_sites[@]}")"
+    if confirm "Should these sites still be checked on VPN connect?"; then
+      site_list=("${existing_sites[@]}")
+    elif confirm "Would you like to specify other sites to check on VPN connect?"; then
+      ask_sites=1
+    fi
+  elif confirm "Would you like to check specific sites for accessibility on VPN connect?"; then
+    ask_sites=1
+  fi
+  if (( ask_sites )); then
+    while prompt "Specify site URLs or domains (comma or space separated, e.g. example.com https://site.org)"; do
+      site_list=() site_bad=""
+      IFS=$', \t' read -ra site_tokens <<<"${REPLY}"
+      for site_tok in ${site_tokens[@]+"${site_tokens[@]}"}; do
+        [[ -n "${site_tok}" ]] || continue
+        if ! site_norm="$(normalize_site_url "${site_tok}")"; then site_bad="${site_tok}"; break; fi
+        if [[ " ${site_list[*]-} " != *" ${site_norm} "* ]]; then site_list+=("${site_norm}"); fi
+      done
+      if [[ -n "${site_bad}" ]]; then warn "${site_bad} is not a valid public HTTP/HTTPS URL or domain"
+      elif (( ${#site_list[@]} == 0 )); then warn "Specify at least one site"
+      else break; fi
+    done
+  fi
+  (( ${#site_list[@]} == 0 )) || sites_summary="$(join_comma "${site_list[@]}")"
+  GUIDE+="$(info "NordVPN has been configured:")"$'\n'
+  GUIDE+="$(info "- prior country or group:" "${group:-none}")"$'\n'
+  GUIDE+="$(info "- sites to check:" "${sites_summary}")"$'\n\n'
 
   # Commit staged settings, configs, and cleanup after all prompts and auth succeeded
+  gw_settings="token=$(kv_quote "${token}")"
+  if (( ${#site_list[@]} > 0 )); then gw_settings+=$'\n'"sites=$(kv_quote "${site_list[*]}")"; fi
+  write_atomic "${ROOT}/settings/${NV_ID}" 600 <<<"${gw_settings}"
   if [[ "${public_action}" == "save" ]]; then write_atomic "${ROOT}/settings/public" 600 <<<"${PUBLIC}"
   elif [[ "${public_action}" == "delete" ]]; then rm --force -- "${ROOT}/settings/public"
   fi
